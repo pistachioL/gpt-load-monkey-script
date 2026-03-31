@@ -12,7 +12,9 @@
 
     // ===== 可按需调整的候选路径 =====
   const BASE_CANDIDATES = ["/api", ""];
-  const ENABLE_SYSTEM_SETTINGS = false;
+  const FORCE_API_BASE = "/api"; // 例如 "/api"；非空时将强制使用该值，跳过自动探测
+  const ENABLE_SYSTEM_SETTINGS = true;
+  const SETTINGS_WRITE_PATHS = ["/settings"]; // 留空则使用 SETTINGS_PATHS；如果你的后端写入路径不同，在这里填，例如 ["/system/settings/save"]
   const SETTINGS_PATHS = [
     "/settings",
     "/settings/all",
@@ -26,7 +28,7 @@
     "/system",
   ];
   const ENABLE_GROUP_DETAIL_FETCH = false;
-  const ENABLE_GROUP_UPDATE = false;
+  const ENABLE_GROUP_UPDATE = true;
   const GROUP_DETAIL_PATHS = (id) => [
     `/groups/${id}`,
     `/groups/detail?id=${id}`,
@@ -154,22 +156,51 @@
       if (x && Array.isArray(x.list)) return x.list;
       if (x && Array.isArray(x.records)) return x.records;
       if (x && Array.isArray(x.items)) return x.items;
+      if (x && Array.isArray(x.data)) return x.data;
+      if (x && x.data && typeof x.data === "object") {
+        if (Array.isArray(x.data.list)) return x.data.list;
+        if (Array.isArray(x.data.records)) return x.data.records;
+        if (Array.isArray(x.data.items)) return x.data.items;
+      }
       return [];
     }
 
     function getGroupId(g) {
-      return g?.id ?? g?.groupId ?? g?.group_id ?? g?.gid ?? g?.groupID ?? null;
+      if (!g || typeof g !== "object") return null;
+      return (
+        g.id ??
+        g.groupId ??
+        g.group_id ??
+        g.gid ??
+        g.groupID ??
+        g.group?.id ??
+        g.group?.groupId ??
+        g.group?.group_id ??
+        g.data?.id ??
+        g.data?.groupId ??
+        g.data?.group_id ??
+        null
+      );
     }
 
     function getGroupName(g) {
       return g?.name ?? g?.groupName ?? g?.group_name ?? g?.title ?? g?.alias ?? String(getGroupId(g) ?? "");
     }
 
+    function normalizeGroupName(name) {
+      return String(name ?? "").trim();
+    }
+
     async function resolveBase(authKey) {
+      if (FORCE_API_BASE) {
+        resolvedBase = FORCE_API_BASE;
+        return resolvedBase;
+      }
       if (resolvedBase !== null) return resolvedBase;
       for (const base of BASE_CANDIDATES) {
         try {
           const res = await fetch(buildUrl(base, "/groups"), {
+            credentials: "include",
             headers: authKey ? { Authorization: normalizeAuth(authKey) } : {},
           });
           if (!res.ok && res.status !== 401) continue;
@@ -193,6 +224,7 @@
     async function apiGet(path, authKey) {
       const base = await resolveBase(authKey);
       const res = await fetch(buildUrl(base, path), {
+        credentials: "include",
         headers: authKey ? { Authorization: normalizeAuth(authKey) } : {},
       });
       if (!res.ok) throw new Error(`GET ${path} ${res.status}`);
@@ -217,6 +249,7 @@
       const base = await resolveBase(authKey);
       const res = await fetch(buildUrl(base, path), {
         method,
+        credentials: "include",
         headers: {
           "Content-Type": "application/json",
           ...(authKey ? { Authorization: normalizeAuth(authKey) } : {}),
@@ -241,7 +274,7 @@
       throw new Error(`所有写入请求都失败: ${candidates.map(c => `${c.method} ${c.path}`).join(", ")}`);
     }
 
-    function normalizeGroupPayload(group) {
+  function normalizeGroupPayload(group) {
       const source = group?.group || group?.group_config
         ? { ...(group.group || {}), ...(group.group_config || {}) }
         : group;
@@ -267,21 +300,102 @@
       for (const k of allowed) {
         if (k in (source || {})) out[k] = source[k];
       }
-      return out;
+      if (!out.name) {
+        out.name = source?.name ?? source?.group_name ?? source?.groupName ?? "";
+      }
+    return out;
+  }
+
+  function hasUpstreams(u) {
+    if (!u) return false;
+    if (Array.isArray(u)) return u.length > 0;
+    if (typeof u === "object") return Object.keys(u).length > 0;
+    return true;
+  }
+
+  function buildSettingsBodies(raw) {
+    const bodies = [];
+    const seen = new Set();
+    const push = (b) => {
+      if (b === undefined || b === null) return;
+      try {
+        const key = JSON.stringify(b);
+        if (!seen.has(key)) {
+          seen.add(key);
+          bodies.push(b);
+        }
+      } catch {
+        bodies.push(b);
+      }
+    };
+
+    if (Array.isArray(raw)) {
+      const flat = {};
+      for (const item of raw) {
+        if (item && Array.isArray(item.settings)) {
+          for (const s of item.settings) {
+            if (!s || s.key === undefined) continue;
+            flat[s.key] = s.value;
+          }
+        } else if (item && item.key !== undefined) {
+          flat[item.key] = item.value;
+        }
+      }
+      push(flat);
+      push({ settings: flat });
+      push({ data: flat });
+      push({ settings: raw });
+      push({ data: raw });
+      push(raw);
+      return bodies;
     }
 
-    function extractKeyValues(keys) {
-      if (!Array.isArray(keys)) return [];
+    if (raw && typeof raw === "object") {
+      push(raw);
+      push({ settings: raw });
+      push({ data: raw });
+      return bodies;
+    }
+
+    return bodies;
+  }
+
+  function extractKeyValues(keys) {
+      if (typeof keys === "string") {
+        return [...new Set(
+          keys
+            .split(/\r?\n|,/)
+            .map(v => String(v || "").trim())
+            .filter(Boolean)
+        )];
+      }
+
+      let list = [];
+      if (Array.isArray(keys)) {
+        list = keys;
+      } else if (keys && typeof keys === "object") {
+        list = normalizeList(keys);
+        if (!list.length && Array.isArray(keys.keys)) list = keys.keys;
+        if (!list.length && Array.isArray(keys.key_values)) list = keys.key_values;
+        if (!list.length && Array.isArray(keys.keyValues)) list = keys.keyValues;
+        if (!list.length && Array.isArray(keys.values)) list = keys.values;
+        if (!list.length && typeof keys.keys_text === "string") return extractKeyValues(keys.keys_text);
+        if (!list.length && typeof keys.keysText === "string") return extractKeyValues(keys.keysText);
+      }
+      if (!Array.isArray(list)) return [];
+
       const out = [];
-      for (const k of keys) {
+      for (const k of list) {
         if (typeof k === "string") out.push(k);
         else if (k && typeof k === "object") {
           if (k.key_value) out.push(k.key_value);
+          else if (k.keyValue) out.push(k.keyValue);
           else if (k.key) out.push(k.key);
           else if (k.value) out.push(k.value);
+          else if (k.token) out.push(k.token);
         }
       }
-      return out.filter(Boolean);
+      return [...new Set(out.map(v => String(v || "").trim()).filter(Boolean))];
     }
 
     async function fetchAllKeys(groupId, authKey) {
@@ -399,13 +513,18 @@
 
         if (ENABLE_SYSTEM_SETTINGS && payload.system_settings) {
           log("更新系统配置...");
-          await apiTrySend([
-            { method: "PUT", path: "/settings", body: payload.system_settings },
-            { method: "POST", path: "/settings", body: payload.system_settings },
-            { method: "PATCH", path: "/settings", body: payload.system_settings },
-            { method: "PUT", path: "/system/settings", body: payload.system_settings },
-            { method: "POST", path: "/system/settings", body: payload.system_settings },
-          ], authKey);
+          const settingsPayloads = buildSettingsBodies(payload.system_settings);
+          const writePaths = SETTINGS_WRITE_PATHS.length ? SETTINGS_WRITE_PATHS : SETTINGS_PATHS;
+          const methods = ["PUT", "POST", "PATCH"];
+          const candidates = [];
+          for (const p of writePaths) {
+            for (const m of methods) {
+              for (const body of settingsPayloads) {
+                candidates.push({ method: m, path: p, body });
+              }
+            }
+          }
+          await apiTrySend(candidates, authKey);
           log("系统配置更新完成。");
         } else {
           log("系统配置未启用或为空，跳过。");
@@ -413,9 +532,11 @@
 
         const currentGroupsRaw = await apiGet("/groups", authKey);
         const currentGroups = normalizeList(currentGroupsRaw);
-        const byName = new Map(
-          currentGroups.map(g => [getGroupName(g) || String(getGroupId(g)), g])
-        );
+        const byName = new Map();
+        for (const g of currentGroups) {
+          const nameKey = normalizeGroupName(getGroupName(g));
+          if (nameKey) byName.set(nameKey, g);
+        }
 
         for (const entry of (payload.groups || [])) {
           const payloadGroup = normalizeGroupPayload(entry);
@@ -429,41 +550,93 @@
             entry?.groupName ??
             entry?.group_name ??
             "";
-          const existing = byName.get(entryName || String(payloadGroup.name || payloadGroup.group_name || ""));
+          const groupNameKey = normalizeGroupName(entryName || payloadGroup.name || payloadGroup.group_name || "");
+          const existing = byName.get(groupNameKey);
           if (existing) {
-            groupId = existing.id;
-            if (ENABLE_GROUP_UPDATE) {
-              log(`更新分组: ${entryName || existing.name} (id=${groupId})`);
-              await apiTrySend([
-                { method: "PUT", path: `/groups/${groupId}`, body: payloadGroup },
-                { method: "PATCH", path: `/groups/${groupId}`, body: payloadGroup },
-                { method: "POST", path: `/groups/${groupId}`, body: payloadGroup },
-              ], authKey);
-            } else {
+            groupId = getGroupId(existing);
+            if (groupId && ENABLE_GROUP_UPDATE) {
+              let baseGroup = existing;
+              if (!hasUpstreams(payloadGroup?.upstreams)) {
+                const detail = await apiTryGet(GROUP_DETAIL_PATHS(groupId), authKey, true);
+                if (detail && typeof detail === "object") {
+                  baseGroup = { ...existing, ...detail };
+                }
+              }
+              const basePayload = normalizeGroupPayload(baseGroup);
+              const mergedPayload = { ...basePayload, ...payloadGroup };
+              if (!hasUpstreams(mergedPayload?.upstreams)) {
+                log(`分组 ${entryName || existing.name} 缺少 upstreams，跳过更新以避免校验失败`);
+              } else {
+                log(`更新分组: ${entryName || existing.name} (id=${groupId})`);
+                await apiTrySend([
+                  { method: "PATCH", path: `/groups/${groupId}`, body: mergedPayload },
+                  { method: "PUT", path: `/groups/${groupId}`, body: mergedPayload },
+                  { method: "POST", path: `/groups/${groupId}`, body: mergedPayload },
+                ], authKey);
+              }
+            } else if (groupId) {
               log(`分组已存在，跳过更新: ${entryName || existing.name} (id=${groupId})`);
+            } else {
+              log(`分组已存在但未拿到 id: ${entryName || existing.name}，稍后尝试回查`);
             }
           } else {
             log(`创建分组: ${entryName || payloadGroup.name || payloadGroup.group_name || "未命名分组"}`);
+            if (!payloadGroup.name && groupNameKey) payloadGroup.name = groupNameKey;
             const created = await apiTrySend([
               { method: "POST", path: "/groups", body: payloadGroup },
             ], authKey);
-            groupId = created?.id || created?.data?.id;
+            groupId = getGroupId(created) || getGroupId(created?.group) || getGroupId(created?.data) || created?.id || created?.data?.id;
           }
 
-          const keyValues = extractKeyValues(entry.keys);
+          if (!groupId && groupNameKey) {
+            const refreshedGroupsRaw = await apiGet("/groups", authKey);
+            const refreshedGroups = normalizeList(refreshedGroupsRaw);
+            const matched = refreshedGroups.find(g => normalizeGroupName(getGroupName(g)) === groupNameKey);
+            if (matched) {
+              groupId = getGroupId(matched);
+              if (groupId) {
+                byName.set(groupNameKey, matched);
+                log(`分组 ${groupNameKey} 回查到 id=${groupId}`);
+              }
+            }
+          }
+
+          const keyValues = extractKeyValues(
+            entry?.keys ??
+            entry?.key_values ??
+            entry?.keyValues ??
+            entry?.keys_text ??
+            entry?.keysText
+          );
+
+          if (!groupId) {
+            log(`分组 ${entryName || groupNameKey || "未命名分组"} 未获取到 groupId，跳过密钥导入。`);
+            continue;
+          }
+          if (!keyValues.length) {
+            log(`分组 ${entryName || groupNameKey || groupId} 无可导入密钥，跳过。`);
+            continue;
+          }
+
           if (groupId && keyValues.length) {
             log(`导入密钥: ${entryName || groupId} (${keyValues.length})`);
+            const keysText = keyValues.join("\n");
             await apiTrySend([
-              { method: "POST", path: "/keys/add-async", body: { group_id: groupId, keys_text: keyValues.join("\n") } },
+              { method: "POST", path: "/keys/add-async", body: { group_id: groupId, keys_text: keysText } },
+              { method: "POST", path: "/keys/add-async", body: { groupId, keys_text: keysText } },
+              { method: "POST", path: "/keys/add-async", body: { group_id: groupId, keysText } },
+              { method: "POST", path: "/keys/add-async", body: { groupId, keysText } },
+              { method: "POST", path: "/keys/add-async", body: { group_id: groupId, keys: keyValues } },
+              { method: "POST", path: "/keys/add-async", body: { groupId, keys: keyValues } },
+              { method: "POST", path: "/keys/add-async", body: { group_id: groupId, keys: keysText } },
+              { method: "POST", path: "/keys/add-async", body: { groupId, keys: keysText } },
               { method: "POST", path: "/keys", body: { groupId, keys: keyValues } },
               { method: "POST", path: "/keys", body: { group_id: groupId, keys: keyValues } },
-              { method: "POST", path: "/keys", body: { groupId, keys: keyValues.join("\n") } },
-              { method: "POST", path: "/keys", body: { group_id: groupId, keys: keyValues.join("\n") } },
+              { method: "POST", path: "/keys", body: { groupId, keys: keysText } },
+              { method: "POST", path: "/keys", body: { group_id: groupId, keys: keysText } },
               { method: "POST", path: "/keys", body: { groupId, key_values: keyValues } },
               { method: "POST", path: "/keys", body: { group_id: groupId, key_values: keyValues } },
             ], authKey);
-          } else {
-            log(`分组 ${entryName || groupId} 无密钥或创建失败，跳过密钥导入。`);
           }
         }
 
