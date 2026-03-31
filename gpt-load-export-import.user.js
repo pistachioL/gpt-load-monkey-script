@@ -3,7 +3,7 @@
   // @namespace    local.gptload.exporter
   // @version      0.1.0
   // @description  导出/导入 GPT-Load 分组、密钥、分组配置、系统配置
-  // @match        http://localhost:3001/*
+  // @match        *://*/*
   // @grant        GM_addStyle
   // ==/UserScript==
 
@@ -38,6 +38,15 @@
     `/groups/config?group_id=${id}`,
     `/group/config?groupId=${id}`,
     `/group/config?group_id=${id}`,
+  ];
+  const GROUP_SUB_GROUPS_PATHS = (id) => [
+    `/groups/${id}/sub-groups`,
+    `/groups/${id}/sub_groups`,
+    `/groups/${id}/subgroups`,
+    `/groups/sub-groups?group_id=${id}`,
+    `/groups/sub-groups?groupId=${id}`,
+    `/groups/subgroups?group_id=${id}`,
+    `/groups/subgroups?groupId=${id}`,
   ];
   const KEYS_PAGE_PATHS = (id, page, pageSize) => [
     `/keys?group_id=${id}&page=${page}&page_size=${pageSize}`,
@@ -300,6 +309,47 @@
       for (const k of allowed) {
         if (k in (source || {})) out[k] = source[k];
       }
+      const aliases = {
+        display_name: ["displayName"],
+        group_type: ["groupType", "type"],
+        channel_type: ["channelType"],
+        test_model: ["testModel"],
+        validation_endpoint: ["validationEndpoint"],
+        param_overrides: ["paramOverrides"],
+        model_redirect_rules: ["modelRedirectRules"],
+        model_redirect_strict: ["modelRedirectStrict"],
+        header_rules: ["headerRules"],
+        proxy_keys: ["proxyKeys"],
+        upstreams: ["upStreams"],
+      };
+      for (const [target, fromKeys] of Object.entries(aliases)) {
+        if (out[target] !== undefined) continue;
+        for (const from of fromKeys) {
+          if (source && source[from] !== undefined) {
+            out[target] = source[from];
+            break;
+          }
+        }
+      }
+      const configObj = source?.config && typeof source.config === "object" ? source.config : null;
+      if (configObj) {
+        if (out.group_type === undefined) {
+          out.group_type = configObj.group_type ?? configObj.groupType ?? configObj.type;
+        }
+        if (out.channel_type === undefined) {
+          out.channel_type = configObj.channel_type ?? configObj.channelType;
+        }
+        if (out.upstreams === undefined) {
+          out.upstreams = configObj.upstreams ?? configObj.upStreams;
+        }
+      }
+      if (typeof out.upstreams === "string") {
+        try {
+          out.upstreams = JSON.parse(out.upstreams);
+        } catch {
+          // keep original
+        }
+      }
       if (!out.name) {
         out.name = source?.name ?? source?.group_name ?? source?.groupName ?? "";
       }
@@ -309,8 +359,118 @@
   function hasUpstreams(u) {
     if (!u) return false;
     if (Array.isArray(u)) return u.length > 0;
+    if (typeof u === "string") {
+      const s = u.trim();
+      if (!s) return false;
+      try {
+        const parsed = JSON.parse(s);
+        return hasUpstreams(parsed);
+      } catch {
+        return false;
+      }
+    }
     if (typeof u === "object") return Object.keys(u).length > 0;
-    return true;
+    return false;
+  }
+
+  function parseMaybeJson(value) {
+    if (typeof value !== "string") return value;
+    const s = value.trim();
+    if (!s) return value;
+    try {
+      return JSON.parse(s);
+    } catch {
+      return value;
+    }
+  }
+
+  function extractUpstreamsValue(candidate) {
+    const v = parseMaybeJson(candidate);
+    if (Array.isArray(v)) return v.length ? v : null;
+    if (!v || typeof v !== "object") return null;
+    if (hasUpstreams(v)) return v;
+    if (hasUpstreams(v.upstreams)) return v.upstreams;
+    if (hasUpstreams(v.upStreams)) return v.upStreams;
+    if (hasUpstreams(v.data?.upstreams)) return v.data.upstreams;
+    if (hasUpstreams(v.data?.upStreams)) return v.data.upStreams;
+    return null;
+  }
+
+  function findUpstreamsInObjectDeep(root, maxDepth = 8) {
+    const seen = new WeakSet();
+    const walk = (node, depth) => {
+      if (!node || typeof node !== "object") return null;
+      if (seen.has(node)) return null;
+      seen.add(node);
+      if (depth > maxDepth) return null;
+
+      if (Array.isArray(node)) {
+        for (const item of node) {
+          const found = walk(item, depth + 1);
+          if (hasUpstreams(found)) return found;
+        }
+        return null;
+      }
+
+      for (const [k, v] of Object.entries(node)) {
+        if (/upstream/i.test(k)) {
+          const found = extractUpstreamsValue(v);
+          if (hasUpstreams(found)) return found;
+        }
+      }
+      for (const value of Object.values(node)) {
+        const found = walk(value, depth + 1);
+        if (hasUpstreams(found)) return found;
+      }
+      return null;
+    };
+    return walk(root, 0);
+  }
+
+  function findEntryUpstreams(entry, payloadGroup, baseGroup) {
+    const candidates = [
+      payloadGroup?.upstreams,
+      payloadGroup?.upStreams,
+      entry?.upstreams,
+      entry?.upStreams,
+      entry?.group?.upstreams,
+      entry?.group?.upStreams,
+      entry?.group_config?.upstreams,
+      entry?.group_config?.upStreams,
+      entry?.group?.config?.upstreams,
+      entry?.group?.config?.upStreams,
+      entry?.group_config?.config?.upstreams,
+      entry?.group_config?.config?.upStreams,
+      baseGroup?.upstreams,
+      baseGroup?.upStreams,
+      baseGroup?.config?.upstreams,
+      baseGroup?.config?.upStreams,
+    ];
+    for (const c of candidates) {
+      const found = extractUpstreamsValue(c);
+      if (hasUpstreams(found)) return found;
+    }
+    const deepFoundFromEntry = findUpstreamsInObjectDeep(entry);
+    if (hasUpstreams(deepFoundFromEntry)) return deepFoundFromEntry;
+    const deepFoundFromBase = findUpstreamsInObjectDeep(baseGroup);
+    if (hasUpstreams(deepFoundFromBase)) return deepFoundFromBase;
+    return null;
+  }
+
+  function isAggregateGroup(group) {
+    const t = String(group?.group_type ?? group?.groupType ?? group?.type ?? "")
+      .trim()
+      .toLowerCase();
+    const c = String(group?.channel_type ?? group?.channelType ?? "")
+      .trim()
+      .toLowerCase();
+    if (t.includes("aggregate") || t.includes("aggregation") || t.includes("agg") || t.includes("聚合")) {
+      return true;
+    }
+    if (c.includes("aggregate") || c.includes("aggregation") || c.includes("agg") || c.includes("聚合")) {
+      return true;
+    }
+    return false;
   }
 
   function buildSettingsBodies(raw) {
@@ -466,16 +626,26 @@
           if (ENABLE_GROUP_DETAIL_FETCH) {
             detail = await apiTryGet(GROUP_DETAIL_PATHS(id), authKey, true);
           }
+          const subGroupsRaw = await apiTryGet(GROUP_SUB_GROUPS_PATHS(id), authKey, true);
+          const subGroups =
+            (Array.isArray(subGroupsRaw) && subGroupsRaw) ||
+            (Array.isArray(subGroupsRaw?.sub_groups) && subGroupsRaw.sub_groups) ||
+            (Array.isArray(subGroupsRaw?.subGroups) && subGroupsRaw.subGroups) ||
+            (Array.isArray(subGroupsRaw?.data?.sub_groups) && subGroupsRaw.data.sub_groups) ||
+            (Array.isArray(subGroupsRaw?.data?.subGroups) && subGroupsRaw.data.subGroups) ||
+            normalizeList(subGroupsRaw);
           const merged = {
             ...g,
             ...(detail && typeof detail === "object" ? detail : {}),
+            ...(Array.isArray(subGroups) && subGroups.length ? { sub_groups: subGroups } : {}),
           };
           fullGroups.push({
             group: merged,
             group_config: pickGroupConfig(merged),
             keys,
+            sub_groups: Array.isArray(subGroups) ? subGroups : [],
           });
-          log(`分组 ${name}: keys=${keys.length}`);
+          log(`分组 ${name}: keys=${keys.length}, sub_groups=${Array.isArray(subGroups) ? subGroups.length : 0}`);
         }
 
         const payload = {
@@ -530,32 +700,443 @@
           log("系统配置未启用或为空，跳过。");
         }
 
-        const currentGroupsRaw = await apiGet("/groups", authKey);
-        const currentGroups = normalizeList(currentGroupsRaw);
         const byName = new Map();
-        for (const g of currentGroups) {
-          const nameKey = normalizeGroupName(getGroupName(g));
-          if (nameKey) byName.set(nameKey, g);
+        const rebuildGroupMap = async () => {
+          const currentGroupsRaw = await apiGet("/groups", authKey);
+          const currentGroups = normalizeList(currentGroupsRaw);
+          byName.clear();
+          for (const g of currentGroups) {
+            const nameKey = normalizeGroupName(getGroupName(g));
+            if (nameKey) byName.set(nameKey, g);
+          }
+          return currentGroups;
+        };
+        await rebuildGroupMap();
+
+        const getEntryName = (entry, payloadGroup) => (
+          entry?.group?.name ??
+          entry?.group?.groupName ??
+          entry?.group?.group_name ??
+          entry?.name ??
+          entry?.groupName ??
+          entry?.group_name ??
+          payloadGroup?.name ??
+          payloadGroup?.group_name ??
+          ""
+        );
+
+        const importEntries = Array.isArray(payload.groups) ? payload.groups : [];
+        const sourceGroupIdToName = new Map();
+        for (const srcEntry of importEntries) {
+          const srcPayloadGroup = normalizeGroupPayload(srcEntry);
+          const srcName = normalizeGroupName(getEntryName(srcEntry, srcPayloadGroup));
+          const srcId =
+            getGroupId(srcEntry?.group) ??
+            getGroupId(srcEntry?.group_config) ??
+            getGroupId(srcEntry);
+          if (srcId !== null && srcId !== undefined && srcName) {
+            sourceGroupIdToName.set(String(srcId), srcName);
+          }
         }
 
-        for (const entry of (payload.groups || [])) {
+        const resolveTargetGroupIdByName = (name) => {
+          const key = normalizeGroupName(name);
+          if (!key) return null;
+          const matched = byName.get(key);
+          return matched ? getGroupId(matched) : null;
+        };
+
+        const normalizeIdValue = (value) => {
+          if (value === null || value === undefined) return null;
+          if (typeof value === "number" && Number.isFinite(value)) return value;
+          const s = String(value).trim();
+          if (!s) return null;
+          if (/^-?\d+$/.test(s)) return Number(s);
+          return s;
+        };
+
+        const normalizeSubGroupWeight = (value) => {
+          const n = Number(value);
+          return Number.isFinite(n) && n > 0 ? n : 1;
+        };
+
+        const remapUpstreamGroupRefs = (upstreams) => {
+          if (!upstreams || typeof upstreams !== "object") return upstreams;
+          let cloned = upstreams;
+          try {
+            cloned = JSON.parse(JSON.stringify(upstreams));
+          } catch {
+            return upstreams;
+          }
+
+          const visit = (node) => {
+            if (!node || typeof node !== "object") return;
+            if (Array.isArray(node)) {
+              for (const item of node) visit(item);
+              return;
+            }
+
+            let refName = normalizeGroupName(
+              node.group_name ??
+              node.groupName ??
+              node.target_group_name ??
+              node.targetGroupName ??
+              node.ref_group_name ??
+              node.refGroupName ??
+              ""
+            );
+            const sourceId =
+              node.group_id ??
+              node.groupId ??
+              node.target_group_id ??
+              node.targetGroupId ??
+              node.ref_group_id ??
+              node.refGroupId;
+            if (!refName && sourceId !== null && sourceId !== undefined) {
+              refName = sourceGroupIdToName.get(String(sourceId)) || "";
+            }
+            if (refName) {
+              const mappedId = resolveTargetGroupIdByName(refName);
+              if (mappedId !== null && mappedId !== undefined) {
+                if ("group_id" in node || "groupId" in node || sourceId !== undefined) {
+                  node.group_id = mappedId;
+                  node.groupId = mappedId;
+                }
+                if ("target_group_id" in node || "targetGroupId" in node) {
+                  node.target_group_id = mappedId;
+                  node.targetGroupId = mappedId;
+                }
+                if ("ref_group_id" in node || "refGroupId" in node) {
+                  node.ref_group_id = mappedId;
+                  node.refGroupId = mappedId;
+                }
+              }
+            }
+            for (const value of Object.values(node)) {
+              if (value && typeof value === "object") visit(value);
+            }
+          };
+
+          visit(cloned);
+          return cloned;
+        };
+
+        const normalizeSubGroupArray = (arr) => {
+          if (!Array.isArray(arr)) return [];
+          const out = [];
+          for (const item of arr) {
+            if (item === null || item === undefined) continue;
+            if (typeof item === "number" || typeof item === "string") {
+              const groupId = normalizeIdValue(item);
+              if (groupId !== null) out.push({ group_id: groupId, weight: 1 });
+              continue;
+            }
+            if (typeof item !== "object") continue;
+            const groupId = normalizeIdValue(
+              item.group_id ??
+              item.groupId ??
+              item.sub_group_id ??
+              item.subGroupId ??
+              item.subgroup_id ??
+              item.subgroupId ??
+              item.sub_id ??
+              item.subId ??
+              item.id ??
+              item.gid ??
+              item.target_group_id ??
+              item.targetGroupId ??
+              item.ref_group_id ??
+              item.refGroupId
+            );
+            const groupName = normalizeGroupName(
+              item.group_name ??
+              item.groupName ??
+              item.name ??
+              item.sub_group_name ??
+              item.subGroupName ??
+              item.subgroup_name ??
+              item.subgroupName ??
+              item.group?.name ??
+              item.group?.group_name ??
+              item.group?.groupName ??
+              item.target_group_name ??
+              item.targetGroupName ??
+              item.ref_group_name ??
+              item.refGroupName ??
+              ""
+            );
+            const weight = normalizeSubGroupWeight(
+              item.weight ??
+              item.ratio ??
+              item.rate ??
+              item.score ??
+              item.priority ??
+              item.group_weight ??
+              item.groupWeight ??
+              1
+            );
+            if (groupId !== null || groupName) {
+              out.push({ group_id: groupId, group_name: groupName, weight });
+            }
+          }
+          return out;
+        };
+
+        const normalizeSubGroupsCandidate = (candidate) => {
+          const v = parseMaybeJson(candidate);
+          if (!v) return [];
+          if (Array.isArray(v)) return normalizeSubGroupArray(v);
+          if (typeof v !== "object") return [];
+
+          const direct =
+            (Array.isArray(v.sub_groups) && v.sub_groups) ||
+            (Array.isArray(v.subGroups) && v.subGroups) ||
+            (Array.isArray(v.groups) && v.groups) ||
+            (Array.isArray(v.items) && v.items) ||
+            (Array.isArray(v.list) && v.list) ||
+            (Array.isArray(v.records) && v.records) ||
+            (Array.isArray(v.upstreams) && v.upstreams) ||
+            (Array.isArray(v.upStreams) && v.upStreams);
+          if (direct) return normalizeSubGroupArray(direct);
+
+          if (v.data && typeof v.data === "object") {
+            const nested = normalizeSubGroupsCandidate(v.data);
+            if (nested.length) return nested;
+          }
+
+          const out = [];
+          for (const [k, val] of Object.entries(v)) {
+            if (!/^-?\d+$/.test(k)) continue;
+            if (val && typeof val === "object") {
+              out.push(...normalizeSubGroupArray([{
+                ...val,
+                group_id:
+                  val.group_id ??
+                  val.groupId ??
+                  val.sub_group_id ??
+                  val.subGroupId ??
+                  val.subgroup_id ??
+                  val.subgroupId ??
+                  k,
+              }]));
+            } else {
+              out.push({
+                group_id: Number(k),
+                weight: normalizeSubGroupWeight(val),
+              });
+            }
+          }
+          return out;
+        };
+
+        const findSubGroupsInObjectDeep = (root, maxDepth = 8) => {
+          const seen = new WeakSet();
+          const walk = (node, depth) => {
+            if (!node || typeof node !== "object") return [];
+            if (seen.has(node)) return [];
+            seen.add(node);
+            if (depth > maxDepth) return [];
+
+            let out = [];
+            if (Array.isArray(node)) {
+              out = out.concat(normalizeSubGroupArray(node));
+              for (const item of node) {
+                out = out.concat(walk(item, depth + 1));
+              }
+              return out;
+            }
+
+            for (const [k, v] of Object.entries(node)) {
+              if (/sub[_-]?groups?/i.test(k)) {
+                out = out.concat(normalizeSubGroupsCandidate(v));
+              }
+            }
+            for (const value of Object.values(node)) {
+              out = out.concat(walk(value, depth + 1));
+            }
+            return out;
+          };
+
+          const deduped = [];
+          const dedupeSet = new Set();
+          for (const item of walk(root, 0)) {
+            const key = `${String(item.group_id ?? "")}|${normalizeGroupName(item.group_name ?? "")}`;
+            if (dedupeSet.has(key)) continue;
+            dedupeSet.add(key);
+            deduped.push(item);
+          }
+          return deduped;
+        };
+
+        const collectSubGroupsFromEntry = (entry, payloadGroup, baseGroup) => {
+          const candidates = [
+            entry?.sub_groups,
+            entry?.subGroups,
+            entry?.group?.sub_groups,
+            entry?.group?.subGroups,
+            entry?.group_config?.sub_groups,
+            entry?.group_config?.subGroups,
+            entry?.group?.config?.sub_groups,
+            entry?.group?.config?.subGroups,
+            entry?.group_config?.config?.sub_groups,
+            entry?.group_config?.config?.subGroups,
+            entry?.group?.aggregate?.sub_groups,
+            entry?.group?.aggregate?.subGroups,
+            entry?.group_config?.aggregate?.sub_groups,
+            entry?.group_config?.aggregate?.subGroups,
+            entry?.group?.upstreams,
+            entry?.group?.upStreams,
+            entry?.group_config?.upstreams,
+            entry?.group_config?.upStreams,
+            payloadGroup?.upstreams,
+            payloadGroup?.upStreams,
+            baseGroup?.sub_groups,
+            baseGroup?.subGroups,
+            baseGroup?.upstreams,
+            baseGroup?.upStreams,
+            findEntryUpstreams(entry, payloadGroup, baseGroup),
+          ];
+          const out = [];
+          const seen = new Set();
+          for (const c of candidates) {
+            for (const item of normalizeSubGroupsCandidate(c)) {
+              const key = `${String(item.group_id ?? "")}|${normalizeGroupName(item.group_name ?? "")}`;
+              if (seen.has(key)) continue;
+              seen.add(key);
+              out.push(item);
+            }
+          }
+          for (const deepNode of [entry, payloadGroup, baseGroup]) {
+            for (const item of findSubGroupsInObjectDeep(deepNode)) {
+              const key = `${String(item.group_id ?? "")}|${normalizeGroupName(item.group_name ?? "")}`;
+              if (seen.has(key)) continue;
+              seen.add(key);
+              out.push(item);
+            }
+          }
+          return out;
+        };
+
+        const mapSubGroupsToTarget = (subGroups, selfGroupId) => {
+          const mapped = [];
+          const unresolved = [];
+          const seen = new Set();
+          for (const sg of subGroups || []) {
+            const sourceId = normalizeIdValue(sg?.group_id);
+            let refName = normalizeGroupName(sg?.group_name);
+            if (!refName && sourceId !== null) {
+              refName = sourceGroupIdToName.get(String(sourceId)) || "";
+            }
+
+            let targetId = null;
+            if (refName) {
+              targetId = resolveTargetGroupIdByName(refName);
+            }
+            if ((targetId === null || targetId === undefined) && sourceId !== null) {
+              const sourceName = sourceGroupIdToName.get(String(sourceId));
+              if (sourceName) targetId = resolveTargetGroupIdByName(sourceName);
+              if (targetId === null || targetId === undefined) targetId = sourceId;
+            }
+            targetId = normalizeIdValue(targetId);
+
+            if (targetId === null) {
+              unresolved.push(refName || String(sourceId ?? ""));
+              continue;
+            }
+            if (selfGroupId !== null && selfGroupId !== undefined && String(targetId) === String(selfGroupId)) {
+              continue;
+            }
+
+            const dedupeKey = String(targetId);
+            if (seen.has(dedupeKey)) continue;
+            seen.add(dedupeKey);
+
+            mapped.push({
+              group_id: targetId,
+              weight: normalizeSubGroupWeight(sg?.weight),
+            });
+          }
+          return {
+            mapped,
+            unresolved: [...new Set(unresolved.filter(Boolean))],
+          };
+        };
+
+        const applyAggregateSubGroups = async ({ groupId, entry, payloadGroup, baseGroup, entryName, roundLabel }) => {
+          const rawSubGroups = collectSubGroupsFromEntry(entry, payloadGroup, baseGroup);
+          if (!rawSubGroups.length) {
+            log(`聚合分组 ${entryName || groupId} 未发现子分组配置，跳过子分组导入`);
+            return;
+          }
+
+          const { mapped, unresolved } = mapSubGroupsToTarget(rawSubGroups, groupId);
+          if (unresolved.length) {
+            throw new Error(`子分组未解析: ${unresolved.slice(0, 5).join(", ")}`);
+          }
+          if (!mapped.length) {
+            log(`聚合分组 ${entryName || groupId} 子分组为空，跳过子分组导入`);
+            return;
+          }
+
+          const paths = [
+            `/groups/${groupId}/sub-groups`,
+            `/groups/${groupId}/sub_groups`,
+            `/groups/${groupId}/subgroups`,
+            `/groups/sub-groups?group_id=${groupId}`,
+            `/groups/sub-groups?groupId=${groupId}`,
+            `/groups/subgroups?group_id=${groupId}`,
+            `/groups/subgroups?groupId=${groupId}`,
+          ];
+          const methods = ["POST", "PUT", "PATCH"];
+          const bodies = [
+            { sub_groups: mapped },
+            { subGroups: mapped },
+            mapped,
+          ];
+          const candidates = [];
+          for (const path of paths) {
+            for (const method of methods) {
+              for (const body of bodies) {
+                candidates.push({ method, path, body });
+              }
+            }
+          }
+
+          log(`${roundLabel}导入聚合子分组: ${entryName || groupId} (${mapped.length})`);
+          await apiTrySend(candidates, authKey);
+        };
+
+        const isAggregateEntry = (entry) => {
+          const payloadGroup = normalizeGroupPayload(entry);
+          return (
+            isAggregateGroup(payloadGroup) ||
+            isAggregateGroup(entry?.group) ||
+            isAggregateGroup(entry?.group_config) ||
+            collectSubGroupsFromEntry(entry, payloadGroup, null).length > 0 ||
+            hasUpstreams(findEntryUpstreams(entry, payloadGroup, null))
+          );
+        };
+
+        const importOneEntry = async (entry, roundLabel) => {
           const payloadGroup = normalizeGroupPayload(entry);
           let groupId = null;
-
-          const entryName =
-            entry?.group?.name ??
-            entry?.group?.groupName ??
-            entry?.group?.group_name ??
-            entry?.name ??
-            entry?.groupName ??
-            entry?.group_name ??
-            "";
+          let baseGroup = null;
+          const entryName = getEntryName(entry, payloadGroup);
           const groupNameKey = normalizeGroupName(entryName || payloadGroup.name || payloadGroup.group_name || "");
+          let aggregate = isAggregateEntry(entry);
+          const recoveredUpstreams = findEntryUpstreams(entry, payloadGroup, null);
+          if (!hasUpstreams(payloadGroup?.upstreams) && hasUpstreams(recoveredUpstreams)) {
+            payloadGroup.upstreams = recoveredUpstreams;
+          }
+          if (aggregate && hasUpstreams(payloadGroup?.upstreams)) {
+            payloadGroup.upstreams = remapUpstreamGroupRefs(payloadGroup.upstreams);
+          }
+
           const existing = byName.get(groupNameKey);
           if (existing) {
             groupId = getGroupId(existing);
             if (groupId && ENABLE_GROUP_UPDATE) {
-              let baseGroup = existing;
+              baseGroup = existing;
               if (!hasUpstreams(payloadGroup?.upstreams)) {
                 const detail = await apiTryGet(GROUP_DETAIL_PATHS(groupId), authKey, true);
                 if (detail && typeof detail === "object") {
@@ -564,24 +1145,33 @@
               }
               const basePayload = normalizeGroupPayload(baseGroup);
               const mergedPayload = { ...basePayload, ...payloadGroup };
-              if (!hasUpstreams(mergedPayload?.upstreams)) {
-                log(`分组 ${entryName || existing.name} 缺少 upstreams，跳过更新以避免校验失败`);
-              } else {
-                log(`更新分组: ${entryName || existing.name} (id=${groupId})`);
-                await apiTrySend([
-                  { method: "PATCH", path: `/groups/${groupId}`, body: mergedPayload },
-                  { method: "PUT", path: `/groups/${groupId}`, body: mergedPayload },
-                  { method: "POST", path: `/groups/${groupId}`, body: mergedPayload },
-                ], authKey);
+              aggregate = aggregate ||
+                isAggregateGroup(basePayload) ||
+                isAggregateGroup(existing) ||
+                isAggregateGroup(baseGroup) ||
+                isAggregateGroup(mergedPayload) ||
+                collectSubGroupsFromEntry(entry, mergedPayload, baseGroup).length > 0 ||
+                hasUpstreams(findEntryUpstreams(entry, mergedPayload, baseGroup));
+              if (aggregate && hasUpstreams(mergedPayload?.upstreams)) {
+                mergedPayload.upstreams = remapUpstreamGroupRefs(mergedPayload.upstreams);
               }
+              log(`${roundLabel}更新分组: ${entryName || existing.name} (id=${groupId})`);
+              await apiTrySend([
+                { method: "PATCH", path: `/groups/${groupId}`, body: mergedPayload },
+                { method: "PUT", path: `/groups/${groupId}`, body: mergedPayload },
+                { method: "POST", path: `/groups/${groupId}`, body: mergedPayload },
+              ], authKey);
             } else if (groupId) {
               log(`分组已存在，跳过更新: ${entryName || existing.name} (id=${groupId})`);
             } else {
               log(`分组已存在但未拿到 id: ${entryName || existing.name}，稍后尝试回查`);
             }
           } else {
-            log(`创建分组: ${entryName || payloadGroup.name || payloadGroup.group_name || "未命名分组"}`);
+            log(`${roundLabel}创建分组: ${entryName || payloadGroup.name || payloadGroup.group_name || "未命名分组"}`);
             if (!payloadGroup.name && groupNameKey) payloadGroup.name = groupNameKey;
+            if (aggregate && hasUpstreams(payloadGroup?.upstreams)) {
+              payloadGroup.upstreams = remapUpstreamGroupRefs(payloadGroup.upstreams);
+            }
             const created = await apiTrySend([
               { method: "POST", path: "/groups", body: payloadGroup },
             ], authKey);
@@ -589,16 +1179,33 @@
           }
 
           if (!groupId && groupNameKey) {
-            const refreshedGroupsRaw = await apiGet("/groups", authKey);
-            const refreshedGroups = normalizeList(refreshedGroupsRaw);
-            const matched = refreshedGroups.find(g => normalizeGroupName(getGroupName(g)) === groupNameKey);
+            await rebuildGroupMap();
+            const matched = byName.get(groupNameKey);
             if (matched) {
               groupId = getGroupId(matched);
               if (groupId) {
-                byName.set(groupNameKey, matched);
                 log(`分组 ${groupNameKey} 回查到 id=${groupId}`);
               }
             }
+          }
+
+          if (!groupId) {
+            throw new Error(`分组 ${entryName || groupNameKey || "未命名分组"} 未获取到 groupId`);
+          }
+
+          if (groupNameKey) {
+            byName.set(groupNameKey, { ...(byName.get(groupNameKey) || {}), id: groupId, name: groupNameKey });
+          }
+
+          if (aggregate) {
+            await applyAggregateSubGroups({
+              groupId,
+              entry,
+              payloadGroup,
+              baseGroup,
+              entryName,
+              roundLabel,
+            });
           }
 
           const keyValues = extractKeyValues(
@@ -608,35 +1215,64 @@
             entry?.keys_text ??
             entry?.keysText
           );
-
-          if (!groupId) {
-            log(`分组 ${entryName || groupNameKey || "未命名分组"} 未获取到 groupId，跳过密钥导入。`);
-            continue;
-          }
           if (!keyValues.length) {
-            log(`分组 ${entryName || groupNameKey || groupId} 无可导入密钥，跳过。`);
-            continue;
+            if (!aggregate) log(`分组 ${entryName || groupNameKey || groupId} 无可导入密钥，跳过。`);
+            return;
           }
 
-          if (groupId && keyValues.length) {
-            log(`导入密钥: ${entryName || groupId} (${keyValues.length})`);
-            const keysText = keyValues.join("\n");
-            await apiTrySend([
-              { method: "POST", path: "/keys/add-async", body: { group_id: groupId, keys_text: keysText } },
-              { method: "POST", path: "/keys/add-async", body: { groupId, keys_text: keysText } },
-              { method: "POST", path: "/keys/add-async", body: { group_id: groupId, keysText } },
-              { method: "POST", path: "/keys/add-async", body: { groupId, keysText } },
-              { method: "POST", path: "/keys/add-async", body: { group_id: groupId, keys: keyValues } },
-              { method: "POST", path: "/keys/add-async", body: { groupId, keys: keyValues } },
-              { method: "POST", path: "/keys/add-async", body: { group_id: groupId, keys: keysText } },
-              { method: "POST", path: "/keys/add-async", body: { groupId, keys: keysText } },
-              { method: "POST", path: "/keys", body: { groupId, keys: keyValues } },
-              { method: "POST", path: "/keys", body: { group_id: groupId, keys: keyValues } },
-              { method: "POST", path: "/keys", body: { groupId, keys: keysText } },
-              { method: "POST", path: "/keys", body: { group_id: groupId, keys: keysText } },
-              { method: "POST", path: "/keys", body: { groupId, key_values: keyValues } },
-              { method: "POST", path: "/keys", body: { group_id: groupId, key_values: keyValues } },
-            ], authKey);
+          log(`导入密钥: ${entryName || groupId} (${keyValues.length})`);
+          const keysText = keyValues.join("\n");
+          await apiTrySend([
+            { method: "POST", path: "/keys/add-async", body: { group_id: groupId, keys_text: keysText } },
+            { method: "POST", path: "/keys/add-async", body: { groupId, keys_text: keysText } },
+            { method: "POST", path: "/keys/add-async", body: { group_id: groupId, keysText } },
+            { method: "POST", path: "/keys/add-async", body: { groupId, keysText } },
+            { method: "POST", path: "/keys/add-async", body: { group_id: groupId, keys: keyValues } },
+            { method: "POST", path: "/keys/add-async", body: { groupId, keys: keyValues } },
+            { method: "POST", path: "/keys/add-async", body: { group_id: groupId, keys: keysText } },
+            { method: "POST", path: "/keys/add-async", body: { groupId, keys: keysText } },
+            { method: "POST", path: "/keys", body: { groupId, keys: keyValues } },
+            { method: "POST", path: "/keys", body: { group_id: groupId, keys: keyValues } },
+            { method: "POST", path: "/keys", body: { groupId, keys: keysText } },
+            { method: "POST", path: "/keys", body: { group_id: groupId, keys: keysText } },
+            { method: "POST", path: "/keys", body: { groupId, key_values: keyValues } },
+            { method: "POST", path: "/keys", body: { group_id: groupId, key_values: keyValues } },
+          ], authKey);
+        };
+
+        const orderedEntries = [...importEntries].sort((a, b) => {
+          const agA = isAggregateEntry(a);
+          const agB = isAggregateEntry(b);
+          if (agA === agB) return 0;
+          return agA ? 1 : -1;
+        });
+
+        const deferred = [];
+        for (const entry of orderedEntries) {
+          try {
+            await importOneEntry(entry, "");
+          } catch (e) {
+            const entryName = getEntryName(entry, normalizeGroupPayload(entry)) || "未命名分组";
+            const aggregate = isAggregateEntry(entry);
+            if (aggregate) {
+              deferred.push(entry);
+              log(`聚合分组 ${entryName} 首轮导入失败，延后重试: ${e.message}`);
+            } else {
+              log(`分组 ${entryName} 导入失败，跳过: ${e.message}`);
+            }
+          }
+        }
+
+        if (deferred.length) {
+          log(`开始重试聚合分组: ${deferred.length}`);
+          await rebuildGroupMap();
+          for (const entry of deferred) {
+            try {
+              await importOneEntry(entry, "[重试] ");
+            } catch (e) {
+              const entryName = getEntryName(entry, normalizeGroupPayload(entry)) || "未命名分组";
+              log(`聚合分组 ${entryName} 重试失败: ${e.message}`);
+            }
           }
         }
 
